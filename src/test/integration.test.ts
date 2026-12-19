@@ -54,7 +54,8 @@ const INTEGRATION_TIMEOUT_MS = Number.isFinite(parsedTimeout) && parsedTimeout >
 /** Play Hub has closed some endpoints to anonymous clients; report that as a skip, not a regression. */
 function upstreamDenied(error: unknown): string | null {
   const message = error instanceof Error ? error.message : String(error);
-  return /\b(401|403|404)\b/.test(message) ? message.slice(0, 120) : null;
+  // Match the status position only: a response body may mention other numbers.
+  return /: (401|403|404) /.test(message) ? message.slice(0, 120) : null;
 }
 
 function isErrorResult(value: unknown): value is { error: string } {

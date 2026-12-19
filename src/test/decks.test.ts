@@ -6,6 +6,7 @@ import {
   fetchDeck,
   fetchEventDecklistEntries,
   fetchEventDetails,
+  fetchGames,
   formatDecklistText,
   getPlayerDecklist,
   isDeckId,
@@ -302,5 +303,17 @@ describe("decklist requests", () => {
     const before = calls.length;
     assert.deepEqual(await searchEventDecklistEntries(900003, "   "), []);
     assert.equal(calls.length, before);
+  });
+});
+
+describe("games list", () => {
+  it("accepts the paginated and the bare-array response", async () => {
+    const game = { id: 1, name: "Fixture Game", slug: "fixture" };
+    mockFetch({ "/games/": { results: [game], next_page_number: null } });
+    assert.deepEqual(await fetchGames(), [game]);
+    mockFetch({ "/games/": [game] });
+    assert.deepEqual(await fetchGames(), [game]);
+    mockFetch({ "/games/": { detail: "unexpected" } });
+    await assert.rejects(() => fetchGames(), /Unexpected games response shape/);
   });
 });

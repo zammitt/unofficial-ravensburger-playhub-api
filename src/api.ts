@@ -73,10 +73,9 @@ export async function loadFilterOptions(): Promise<void> {
       console.error("Warning: Failed to load filter options from API:", result.reason);
     }
   }
-  updateFilterMaps(
-    formats.status === "fulfilled" ? formats.value : [],
-    categories.status === "fulfilled" ? categories.value : []
-  );
+  // Keep a list that loaded earlier when its reload fails.
+  if (formats.status === "fulfilled") FORMAT_MAP = new Map(formats.value.map((f) => [f.name, f.id]));
+  if (categories.status === "fulfilled") CATEGORY_MAP = new Map(categories.value.map((c) => [c.name, c.id]));
   console.error(`Loaded ${FORMAT_MAP.size} formats and ${CATEGORY_MAP.size} categories from API`);
 }
 
