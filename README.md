@@ -61,7 +61,6 @@ if (areDecklistsPublished(event)) {
   // Every player with a list: { playerId, deckId, playerName, registrationStatus }
   const entries = await fetchEventDecklistEntries(event.id);
 
-  // playerId is the `player.id` used in standings and matches.
   const result = await getPlayerDecklist(event.id, entries[0].playerId);
   console.log(formatDecklistText(result!.decklist)); // "4 Card - Version" per line
 }
@@ -70,14 +69,20 @@ if (areDecklistsPublished(event)) {
 | Function | Purpose |
 | --- | --- |
 | `areDecklistsPublished(event)` | Whether the event's lists are public. |
-| `fetchEventDecklistEntries(eventId)` | Players with a list. Walks the roster 250 rows per request, sequentially; empty when unpublished. Cached for an hour. |
-| `searchEventDecklistEntries(eventId, name)` | The same, for a name search, in one request. |
+| `fetchEventDecklistEntries(eventId)` | Players with a list. Walks the roster 250 rows per request, sequentially; empty when unpublished. Cached for an hour; concurrent calls share one walk. |
+| `searchEventDecklistEntries(eventId, name, pageSize?)` | The same for a name search, in one uncached request. Reads the first `pageSize` matches (default 25, at most 250). |
 | `getPlayerDecklist(eventId, playerId)` | One player's normalized list, or `null`. |
-| `fetchDeck(deckId)` / `fetchDecklist(deckId)` | Raw or normalized deck by ID. Cached for 7 days: published lists are locked. |
+| `fetchDeck(deckId, { locked })` / `fetchDecklist(deckId, { locked })` | Raw or normalized deck by ID. Cached for an hour, or 7 days with `locked: true`: only a deck reached through an event with published lists is locked by its organizer. |
 | `normalizeDeck(rawDeck)` | Pure conversion to `{ format, inks, count, sections[].cards[] }` for callers with their own HTTP layer or cache. |
 | `formatDecklistText(decklist)` | Plain-text export. |
 
-Guests have no Play Hub account: their `playerId` is the negative registration ID.
+`playerId` is the `player.id` used in standings and matches. Guests have no Play Hub
+account: their `playerId` is the negative registration ID (the `user_event_status.id`
+that standings and matches report for them).
+
+Results are private copies. Organizers often publish lists after an event ends, so an
+unpublished answer is rechecked against Play Hub at most once every 10 minutes per event
+(`fetchEventDetails(eventId, { fresh: true })` bypasses the event cache yourself).
 A large roster takes several requests; reuse the result instead of polling.
 
 ## Build

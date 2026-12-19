@@ -327,10 +327,13 @@ export async function fetchEvents(params: Record<string, string | string[]>): Pr
   return data;
 }
 
-/** Fetch full event details. Cached with TTL (7 days for past events, 1 min for in-progress). */
-export async function fetchEventDetails(eventId: number): Promise<Event> {
+/**
+ * Fetch full event details. Cached with TTL (7 days for past events, 1 min for in-progress).
+ * Pass `{ fresh: true }` to bypass the cached copy, e.g. for settings that change after an event ends.
+ */
+export async function fetchEventDetails(eventId: number, options?: { fresh?: boolean }): Promise<Event> {
   const key = String(eventId);
-  const cached = eventDetailsCache.get(key);
+  const cached = options?.fresh ? undefined : eventDetailsCache.get(key);
   if (cached) return cached;
 
   const url = `${API_BASE}/events/${eventId}/`;

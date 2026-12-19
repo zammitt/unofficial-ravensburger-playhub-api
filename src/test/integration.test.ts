@@ -3,10 +3,10 @@ import { describe, it } from "node:test";
 import {
   // Core API
   areDecklistsPublished,
+  decklistEntriesFromRegistrations,
   expandStatusesForApi,
-  fetchEventDecklistEntries,
+  fetchDecklist,
   formatDecklistText,
-  getPlayerDecklist,
   fetchAllEventStandings,
   fetchAllRoundStandings,
   fetchCardById,
@@ -268,7 +268,7 @@ describe("Core API", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () => 
 // ============================================================================
 
 describe("Decklists", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () => {
-  it("lists published decklists and fetches one", async (t) => {
+  it("finds a published decklist and fetches it", async (t) => {
     // A large public event that published decklists. Override when it ages out.
     const eventId = Number.parseInt(process.env.PLAYHUB_DECKLIST_EVENT_ID ?? "1323660", 10);
     let event: Event;
@@ -283,13 +283,17 @@ describe("Decklists", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () =>
       return;
     }
 
-    const entries = await fetchEventDecklistEntries(eventId);
-    assert.ok(entries.length > 0);
-    const result = await getPlayerDecklist(eventId, entries[0].playerId);
-    assert.ok(result);
-    assert.ok(result.decklist.count > 0);
-    assert.ok(result.decklist.sections[0].cards[0].fullName.length > 0);
-    assert.match(formatDecklistText(result.decklist), /^\d+ \S/);
+    // One roster page and one deck: never walk a large roster from a routine test run.
+    const page = await fetchEventRegistrations(eventId, 1, 25);
+    const entries = decklistEntriesFromRegistrations(page.results);
+    if (entries.length === 0) {
+      t.skip(`No decklists on the first roster page of event ${eventId}`);
+      return;
+    }
+    const decklist = await fetchDecklist(entries[0].deckId, { locked: true });
+    assert.ok(decklist.count > 0);
+    assert.ok(decklist.sections[0].cards[0].fullName.length > 0);
+    assert.match(formatDecklistText(decklist), /^\d+ \S/);
   });
 });
 

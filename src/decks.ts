@@ -27,14 +27,27 @@ import { createTtlCache } from "./ttlCache.js";
 export const DECKLIST_STATUS_PUBLISHED = "PUBLISHED";
 
 const DECK_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const DECK_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DECK_LOCKED_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DECK_CACHE_TTL_MS = 60 * 60 * 1000;
 const DECK_INDEX_CACHE_TTL_MS = 60 * 60 * 1000;
+const UNPUBLISHED_RECHECK_MS = 10 * 60 * 1000;
+const SEARCH_PAGE_SIZE = 25;
 // Play Hub caps roster pages at 250 rows whatever the requested size.
 const DECK_INDEX_PAGE_SIZE = 250;
 const DECK_INDEX_MAX_PAGES = 40;
 
 const deckCache = createTtlCache<PlayhubDeck>({ maxSize: 500 });
 const deckIndexCache = createTtlCache<EventDecklistEntry[]>({ maxSize: 50 });
+const unpublishedCache = createTtlCache<true>({ maxSize: 500 });
+// Concurrent callers share one request (or one roster walk) instead of repeating it.
+const deckRequests = new Map<string, Promise<PlayhubDeck>>();
+const deckIndexRequests = new Map<string, Promise<EventDecklistEntry[]>>();
+
+function assertEventId(eventId: number): void {
+  if (!Number.isSafeInteger(eventId) || eventId <= 0) {
+    throw new Error(`Invalid event ID: ${String(eventId)}`);
+  }
+}
 
 /** True when the organizer has made this event's decklists public. */
 export function areDecklistsPublished(event: Pick<Event, "settings"> | null | undefined): boolean {
@@ -47,8 +60,9 @@ export function isDeckId(value: unknown): value is string {
 }
 
 /**
- * Stable player ID for a registration: the Play Hub user ID, or the negative
- * registration ID for a guest (guests have no account and exist only in one event).
+ * Stable player ID for a registration: the Play Hub user ID (the `player.id` in standings
+ * and matches), or the negative registration ID for a guest. Guests have no account; their
+ * registration ID is the `user_event_status.id` that standings and matches report for them.
  */
 export function registrationPlayerId(entry: RegistrationEntry): number | null {
   const userId = entry.user?.id;
@@ -164,27 +178,41 @@ export function formatDecklistText(decklist: Decklist): string {
     .join("\n\n");
 }
 
-/** Fetch one raw deck by ID. Cached for 7 days: published tournament lists are locked. */
-export async function fetchDeck(deckId: string): Promise<PlayhubDeck> {
+/**
+ * Fetch one raw deck by ID. Returns a private copy. Cached for an hour, or for 7 days with
+ * `{ locked: true }`: use that only for a deck reached through an event with published
+ * decklists, which the organizer has locked.
+ */
+export async function fetchDeck(deckId: string, options?: { locked?: boolean }): Promise<PlayhubDeck> {
   if (!isDeckId(deckId)) throw new Error(`Invalid deck ID: ${String(deckId)}`);
   const key = deckId.toLowerCase();
   const cached = deckCache.get(key);
-  if (cached) return cached;
+  if (cached) return structuredClone(cached);
 
-  const url = `${API_BASE}/deckbuilder/decks/${encodeURIComponent(key)}/`;
-  const response = await fetchWithRetry(url, { method: "GET", headers });
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`Failed to fetch deck: ${response.status} ${response.statusText} - ${body}`);
+  let request = deckRequests.get(key);
+  if (!request) {
+    request = (async () => {
+      const url = `${API_BASE}/deckbuilder/decks/${encodeURIComponent(key)}/`;
+      const response = await fetchWithRetry(url, { method: "GET", headers });
+      if (!response.ok) {
+        const body = await response.text();
+        throw new Error(`Failed to fetch deck: ${response.status} ${response.statusText} - ${body}`);
+      }
+      const deck = await response.json() as PlayhubDeck | null;
+      if (!deck || typeof deck !== "object" || typeof deck.id !== "string") {
+        throw new Error("Unexpected deck response shape");
+      }
+      deckCache.set(key, deck, options?.locked ? DECK_LOCKED_CACHE_TTL_MS : DECK_CACHE_TTL_MS);
+      return deck;
+    })().finally(() => deckRequests.delete(key));
+    deckRequests.set(key, request);
   }
-  const deck = await response.json() as PlayhubDeck;
-  deckCache.set(key, deck, DECK_CACHE_TTL_MS);
-  return deck;
+  return structuredClone(await request);
 }
 
-/** Fetch one deck by ID and normalize it. */
-export async function fetchDecklist(deckId: string): Promise<Decklist> {
-  return normalizeDeck(await fetchDeck(deckId));
+/** Fetch one deck by ID and normalize it. See fetchDeck for `locked`. */
+export async function fetchDecklist(deckId: string, options?: { locked?: boolean }): Promise<Decklist> {
+  return normalizeDeck(await fetchDeck(deckId, options));
 }
 
 async function fetchRegistrationsPage(
@@ -206,42 +234,81 @@ async function fetchRegistrationsPage(
 }
 
 /**
- * List every player in an event who has a published decklist. Returns an empty list when
- * the organizer has not published decklists. Requests are sequential, one page at a time.
+ * Whether the event's decklists are public right now. Organizers often publish after the
+ * event ends, when its details are already cached for days, so an unpublished answer from
+ * the cache is confirmed with a fresh read at most once every 10 minutes per event.
  */
-export async function fetchEventDecklistEntries(eventId: number): Promise<EventDecklistEntry[]> {
+async function decklistsPublished(eventId: number): Promise<boolean> {
+  assertEventId(eventId);
+  if (areDecklistsPublished(await fetchEventDetails(eventId))) return true;
   const key = String(eventId);
-  const cached = deckIndexCache.get(key);
-  if (cached) return cached;
+  if (unpublishedCache.get(key)) return false;
+  const published = areDecklistsPublished(await fetchEventDetails(eventId, { fresh: true }));
+  if (!published) unpublishedCache.set(key, true, UNPUBLISHED_RECHECK_MS);
+  return published;
+}
 
-  const event = await fetchEventDetails(eventId);
-  if (!areDecklistsPublished(event)) return [];
+async function walkEventDecklistEntries(eventId: number): Promise<EventDecklistEntry[]> {
+  if (!(await decklistsPublished(eventId))) return [];
 
   const entries: EventDecklistEntry[] = [];
   let page: number | null = 1;
-  for (let i = 0; page != null && i < DECK_INDEX_MAX_PAGES; i++) {
+  for (let i = 0; page != null; i++) {
+    if (i >= DECK_INDEX_MAX_PAGES) {
+      throw new Error(`Event ${eventId} roster exceeds ${DECK_INDEX_MAX_PAGES} pages; decklist index not built.`);
+    }
     const response: RegistrationsResponse = await fetchRegistrationsPage(eventId, page, DECK_INDEX_PAGE_SIZE);
     entries.push(...decklistEntriesFromRegistrations(response.results ?? []));
-    page = response.next_page_number ?? null;
+    const next: number | null | undefined = response.next_page_number;
+    // Stop on anything but a strictly later page, so a bad cursor cannot loop.
+    page = typeof next === "number" && next > page ? next : null;
   }
-  deckIndexCache.set(key, entries, DECK_INDEX_CACHE_TTL_MS);
+  deckIndexCache.set(String(eventId), entries, DECK_INDEX_CACHE_TTL_MS);
   return entries;
 }
 
 /**
- * Find players with a published decklist by (partial) name using Play Hub's own roster
- * search: one request instead of walking the whole roster.
+ * List every player in an event who has a published decklist. Returns an empty list when
+ * the organizer has not published decklists. Requests are sequential, one page at a time;
+ * concurrent calls for the same event share one walk. Returns a private copy.
  */
-export async function searchEventDecklistEntries(eventId: number, name: string): Promise<EventDecklistEntry[]> {
-  const event = await fetchEventDetails(eventId);
-  if (!areDecklistsPublished(event)) return [];
-  const response = await fetchRegistrationsPage(eventId, 1, 25, name.trim());
+export async function fetchEventDecklistEntries(eventId: number): Promise<EventDecklistEntry[]> {
+  assertEventId(eventId);
+  const key = String(eventId);
+  let entries = deckIndexCache.get(key);
+  if (!entries) {
+    let request = deckIndexRequests.get(key);
+    if (!request) {
+      request = walkEventDecklistEntries(eventId).finally(() => deckIndexRequests.delete(key));
+      deckIndexRequests.set(key, request);
+    }
+    entries = await request;
+  }
+  return entries.map((entry) => ({ ...entry }));
+}
+
+/**
+ * Find players with a published decklist by (partial) name using Play Hub's own roster
+ * search: one uncached request instead of walking the whole roster. Reads only the first
+ * `pageSize` matches (default 25, at most 250). A blank name returns no results.
+ */
+export async function searchEventDecklistEntries(
+  eventId: number,
+  name: string,
+  pageSize: number = SEARCH_PAGE_SIZE
+): Promise<EventDecklistEntry[]> {
+  assertEventId(eventId);
+  const query = String(name ?? "").trim();
+  if (!query) return [];
+  if (!(await decklistsPublished(eventId))) return [];
+  const size = Math.max(1, Math.min(Math.trunc(pageSize) || SEARCH_PAGE_SIZE, DECK_INDEX_PAGE_SIZE));
+  const response = await fetchRegistrationsPage(eventId, 1, size, query);
   return decklistEntriesFromRegistrations(response.results ?? []);
 }
 
 /**
- * Get one player's published decklist for an event. `playerId` is the Play Hub user ID
- * (the `player.id` in standings and matches), or the negative registration ID for a guest.
+ * Get one player's published decklist for an event. `playerId` comes from
+ * fetchEventDecklistEntries (see registrationPlayerId for guests).
  * Returns null when decklists are not published or the player has none.
  */
 export async function getPlayerDecklist(
@@ -251,5 +318,5 @@ export async function getPlayerDecklist(
   const entries = await fetchEventDecklistEntries(eventId);
   const entry = entries.find((candidate) => candidate.playerId === playerId);
   if (!entry) return null;
-  return { entry, decklist: await fetchDecklist(entry.deckId) };
+  return { entry, decklist: await fetchDecklist(entry.deckId, { locked: true }) };
 }

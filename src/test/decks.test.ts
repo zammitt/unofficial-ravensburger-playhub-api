@@ -5,6 +5,7 @@ import {
   decklistEntriesFromRegistrations,
   fetchDeck,
   fetchEventDecklistEntries,
+  fetchEventDetails,
   formatDecklistText,
   getPlayerDecklist,
   isDeckId,
@@ -163,6 +164,34 @@ describe("decklist requests", () => {
     assert.equal(calls.length, 1);
   });
 
+  it("returns private copies and rejects malformed deck responses", async () => {
+    const id = "44444444-4444-4444-8444-444444444444";
+    const bad = "55555555-5555-4555-8555-555555555555";
+    mockFetch({ [`/deckbuilder/decks/${id}/`]: rawDeck(id), [`/deckbuilder/decks/${bad}/`]: null });
+    const first = await fetchDeck(id);
+    first.sections = [];
+    assert.equal((await fetchDeck(id)).sections?.length, 1);
+    await assert.rejects(() => fetchDeck(bad), /Unexpected deck response shape/);
+  });
+
+  it("shares one request between concurrent callers", async () => {
+    const id = "66666666-6666-4666-8666-666666666666";
+    const calls = mockFetch({ [`/deckbuilder/decks/${id}/`]: rawDeck(id) });
+    const decks = await Promise.all([fetchDeck(id), fetchDeck(id), fetchDeck(id)]);
+    assert.ok(decks.every((deck) => deck.id === id));
+    assert.equal(calls.length, 1);
+  });
+
+  it("rejects malformed event IDs without a request", async () => {
+    const calls = mockFetch({});
+    for (const eventId of [0, -1, 1.5, Number.NaN, "1/../../x" as unknown as number]) {
+      await assert.rejects(() => fetchEventDecklistEntries(eventId), /Invalid event ID/);
+      await assert.rejects(() => searchEventDecklistEntries(eventId, "a"), /Invalid event ID/);
+      await assert.rejects(() => getPlayerDecklist(eventId, 1), /Invalid event ID/);
+    }
+    assert.equal(calls.length, 0);
+  });
+
   it("does not read the roster when decklists are unpublished", async () => {
     const calls = mockFetch({
       "/events/900001/": { id: 900001, name: "Hidden", start_datetime: "2026-01-01T00:00:00Z", settings: { decklist_status: "SUBMISSIONS_CLOSED" } },
@@ -171,6 +200,64 @@ describe("decklist requests", () => {
     assert.equal(await getPlayerDecklist(900001, 42), null);
     assert.deepEqual(await searchEventDecklistEntries(900001, "Player"), []);
     assert.ok(calls.every((call) => !call.includes("registrations")));
+    // One cached read plus one confirmation; later calls reuse the unpublished marker.
+    assert.equal(calls.length, 2);
+  });
+
+  it("notices lists published after a completed event was cached", async () => {
+    const event = (status: string) => ({
+      id: 900004,
+      name: "Late",
+      display_status: "past",
+      start_datetime: "2026-01-01T00:00:00Z",
+      settings: { decklist_status: status },
+    });
+    mockFetch({ "/events/900004/": event("SUBMISSIONS_CLOSED") });
+    assert.equal((await fetchEventDetails(900004)).settings?.decklist_status, "SUBMISSIONS_CLOSED");
+
+    // The 7-day event cache still says unpublished; the index confirms with a fresh read.
+    const calls = mockFetch({
+      "/events/900004/registrations/": {
+        next_page_number: null,
+        results: [{ id: 1, user: { id: 42 }, best_identifier: "Player A", deck_id: DECK_A }],
+      },
+      "/events/900004/": event("PUBLISHED"),
+    });
+    const entries = await fetchEventDecklistEntries(900004);
+    assert.deepEqual(entries.map((entry) => entry.playerId), [42]);
+    assert.equal(calls.length, 2);
+  });
+
+  it("stops on a cursor that does not advance and coalesces concurrent walks", async () => {
+    const calls = mockFetch({
+      "/events/900005/registrations/": {
+        next_page_number: 1,
+        results: [{ id: 1, user: { id: 42 }, best_identifier: "Player A", deck_id: DECK_A }],
+      },
+      "/events/900005/": { id: 900005, name: "Loop", start_datetime: "2026-01-01T00:00:00Z", settings: { decklist_status: "PUBLISHED" } },
+    });
+    const [first, second] = await Promise.all([fetchEventDecklistEntries(900005), fetchEventDecklistEntries(900005)]);
+    assert.equal(first.length, 1);
+    assert.notEqual(first, second);
+    first[0].playerName = "changed";
+    assert.equal((await fetchEventDecklistEntries(900005))[0].playerName, "Player A");
+    assert.equal(calls.filter((call) => call.includes("registrations")).length, 1);
+  });
+
+  it("refuses to cache a roster that exceeds the page cap", async () => {
+    let page = 0;
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      calls.push(url.pathname);
+      if (!url.pathname.includes("registrations")) {
+        return Response.json({ id: 900006, name: "Huge", start_datetime: "2026-01-01T00:00:00Z", settings: { decklist_status: "PUBLISHED" } });
+      }
+      page += 1;
+      return Response.json({ next_page_number: page + 1, results: [] });
+    }) as typeof fetch;
+    await assert.rejects(() => fetchEventDecklistEntries(900006), /exceeds 40 pages/);
+    assert.equal(calls.filter((path) => path.includes("registrations")).length, 40);
   });
 
   it("walks the roster and returns one player's decklist", async () => {
@@ -211,5 +298,9 @@ describe("decklist requests", () => {
     const entries = await searchEventDecklistEntries(900003, " Player ");
     assert.deepEqual(entries.map((entry) => entry.playerId), [42]);
     assert.ok(calls.some((call) => call.includes("name=Player")));
+    assert.ok(calls.some((call) => call.includes("page_size=25")));
+    const before = calls.length;
+    assert.deepEqual(await searchEventDecklistEntries(900003, "   "), []);
+    assert.equal(calls.length, before);
   });
 });
