@@ -63,16 +63,20 @@ let CATEGORY_MAP: Map<string, string> = new Map();
 
 /** Load and cache formats and categories from the API (called at server startup). */
 export async function loadFilterOptions(): Promise<void> {
-  try {
-    const [formats, categories] = await Promise.all([
-      fetchGameplayFormats(),
-      fetchCategories(),
-    ]);
-    updateFilterMaps(formats, categories);
-    console.error(`Loaded ${FORMAT_MAP.size} formats and ${CATEGORY_MAP.size} categories from API`);
-  } catch (error) {
-    console.error("Warning: Failed to load filter options from API:", error);
+  // Load each list on its own: one denied endpoint must not discard the other.
+  const [formats, categories] = await Promise.allSettled([
+    fetchGameplayFormats(),
+    fetchCategories(),
+  ]);
+  for (const result of [formats, categories]) {
+    if (result.status === "rejected") {
+      console.error("Warning: Failed to load filter options from API:", result.reason);
+    }
   }
+  // Keep a list that loaded earlier when its reload fails.
+  if (formats.status === "fulfilled") FORMAT_MAP = new Map(formats.value.map((f) => [f.name, f.id]));
+  if (categories.status === "fulfilled") CATEGORY_MAP = new Map(categories.value.map((c) => [c.name, c.id]));
+  console.error(`Loaded ${FORMAT_MAP.size} formats and ${CATEGORY_MAP.size} categories from API`);
 }
 
 /** Update the in-memory format/category maps (e.g. after list_filters refresh). */
@@ -171,7 +175,7 @@ function cacheTtlForEvent(event: Event): number {
 export async function fetchGameplayFormats(): Promise<GameplayFormat[]> {
   const url = `${API_BASE}/gameplay-formats/?game_slug=disney-lorcana`;
   const response = await fetchWithRetry(url, { headers: { Referer: "https://tcg.ravensburgerplay.com/" } });
-  if (!response.ok) throw new Error("Failed to fetch formats");
+  if (!response.ok) throw new Error(`Failed to fetch formats: ${response.status} ${response.statusText}`);
   return response.json();
 }
 
@@ -203,7 +207,11 @@ export async function fetchGames(): Promise<GameSummary[]> {
     const text = await response.text();
     throw new Error(`Failed to fetch games: ${response.status} ${response.statusText} - ${text}`);
   }
-  return response.json();
+  // Play Hub now paginates this list; older responses were a bare array.
+  const payload = await response.json() as GameSummary[] | { results?: GameSummary[] };
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.results)) return payload.results;
+  throw new Error("Unexpected games response shape");
 }
 
 export async function fetchGameDetails(gameSlug: string): Promise<GameSummary> {
@@ -327,10 +335,13 @@ export async function fetchEvents(params: Record<string, string | string[]>): Pr
   return data;
 }
 
-/** Fetch full event details. Cached with TTL (7 days for past events, 1 min for in-progress). */
-export async function fetchEventDetails(eventId: number): Promise<Event> {
+/**
+ * Fetch full event details. Cached with TTL (7 days for past events, 1 min for in-progress).
+ * Pass `{ fresh: true }` to bypass the cached copy, e.g. for settings that change after an event ends.
+ */
+export async function fetchEventDetails(eventId: number, options?: { fresh?: boolean }): Promise<Event> {
   const key = String(eventId);
-  const cached = eventDetailsCache.get(key);
+  const cached = options?.fresh ? undefined : eventDetailsCache.get(key);
   if (cached) return cached;
 
   const url = `${API_BASE}/events/${eventId}/`;

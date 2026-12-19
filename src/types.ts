@@ -158,6 +158,9 @@ export interface Event {
   url?: string | null;
   settings?: {
     event_lifecycle_status?: string;
+    /** "PUBLISHED" once the organizer has made decklists public. See areDecklistsPublished. */
+    decklist_status?: string | null;
+    [key: string]: unknown;
   };
   /** Tournament phases and rounds (when event has rounds). Use round IDs with get_tournament_round_standings. */
   tournament_phases?: TournamentPhase[];
@@ -295,6 +298,7 @@ export interface RegistrationEntry {
   /** API uses best_identifier for display name (e.g. "Corey J", "Corex"). */
   best_identifier?: string;
   user?: {
+    id?: number;
     username?: string;
     display_name?: string;
     first_name?: string;
@@ -308,6 +312,9 @@ export interface RegistrationEntry {
   registration_status?: string;
   registered_at?: string;
   registration_completed_datetime?: string;
+  is_guest?: boolean;
+  /** Deck submitted for this event (UUID), when the player has one. Fetch it with fetchDeck. */
+  deck_id?: string | null;
   [key: string]: unknown;
 }
 
@@ -319,6 +326,94 @@ export interface RegistrationsResponse {
   next_page_number: number | null;
   previous_page_number: number | null;
   results: RegistrationEntry[];
+}
+
+/** A card as embedded in a deck (raw Play Hub shape). Lorcana data lives in attribute_values. */
+export interface PlayhubDeckCard {
+  id?: string;
+  name?: string;
+  display_name?: string;
+  type?: string | null;
+  image_url?: string | null;
+  /** e.g. Name, Version, Ink, "Ink Cost", Inkable, Classifications, Rarity, "Card Image". */
+  attribute_values?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface PlayhubDeckCardEntry {
+  id?: string;
+  quantity?: number;
+  foil?: boolean;
+  sort_order?: number;
+  card?: PlayhubDeckCard;
+  [key: string]: unknown;
+}
+
+export interface PlayhubDeckSection {
+  id?: string;
+  name?: string;
+  section_type?: string;
+  sort_order?: number;
+  card_count?: number;
+  cards?: PlayhubDeckCardEntry[];
+  [key: string]: unknown;
+}
+
+/** Raw deck from deckbuilder/decks/{id}/. */
+export interface PlayhubDeck {
+  id: string;
+  name?: string;
+  format?: string | null;
+  card_count?: number;
+  user?: { id?: number; best_identifier?: string; [key: string]: unknown } | null;
+  sections?: PlayhubDeckSection[];
+  [key: string]: unknown;
+}
+
+/** One card line in a normalized decklist. */
+export interface DecklistCard {
+  quantity: number;
+  name: string;
+  /** Lorcana subtitle, e.g. "Snow Artist". Absent for actions, items and locations without one. */
+  version?: string;
+  /** "Name - Version", or the name alone. */
+  fullName: string;
+  /** Capitalized ink names; two entries for dual-ink cards. */
+  inks: string[];
+  cost: number | null;
+  /** Character, Action, Item or Location. */
+  type: string | null;
+  inkable: boolean | null;
+  classifications: string[];
+  rarity: string | null;
+  imageUrl: string | null;
+}
+
+export interface DecklistSection {
+  name: string;
+  type: string;
+  count: number;
+  cards: DecklistCard[];
+}
+
+/** Normalized deck (see normalizeDeck). */
+export interface Decklist {
+  id: string;
+  name: string | null;
+  format: string | null;
+  /** Distinct inks across all cards, sorted. */
+  inks: string[];
+  count: number;
+  sections: DecklistSection[];
+}
+
+/** A player with a published decklist in one event. */
+export interface EventDecklistEntry {
+  /** Play Hub user ID, or the negative registration ID for a guest. */
+  playerId: number;
+  deckId: string;
+  playerName: string;
+  registrationStatus?: string;
 }
 
 /** Aggregated stats for one player across multiple events (leaderboard). */

@@ -2,7 +2,11 @@ import assert from "node:assert";
 import { describe, it } from "node:test";
 import {
   // Core API
+  areDecklistsPublished,
+  decklistEntriesFromRegistrations,
   expandStatusesForApi,
+  fetchDecklist,
+  formatDecklistText,
   fetchAllEventStandings,
   fetchAllRoundStandings,
   fetchCardById,
@@ -46,6 +50,13 @@ const parsedTimeout = Number.parseInt(process.env.INTEGRATION_TEST_TIMEOUT_MS ??
 const INTEGRATION_TIMEOUT_MS = Number.isFinite(parsedTimeout) && parsedTimeout > 0
   ? parsedTimeout
   : 300_000;
+
+/** Play Hub has closed some endpoints to anonymous clients; report that as a skip, not a regression. */
+function upstreamDenied(error: unknown): string | null {
+  const message = error instanceof Error ? error.message : String(error);
+  // Match the status position only: a response body may mention other numbers.
+  return /: (401|403|404) /.test(message) ? message.slice(0, 120) : null;
+}
 
 function isErrorResult(value: unknown): value is { error: string } {
   return typeof value === "object" && value !== null && "error" in value;
@@ -109,11 +120,18 @@ describe("Core API", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () => 
     assert.deepStrictEqual(expandStatusesForApi(["upcoming", "past"]), ["upcoming", "past"]);
   });
 
-  it("fetches gameplay formats and categories", async () => {
-    const [formats, categories] = await Promise.all([
-      fetchGameplayFormats(),
-      fetchCategories(),
-    ]);
+  it("fetches gameplay formats and categories", async (t) => {
+    let formats: Awaited<ReturnType<typeof fetchGameplayFormats>>;
+    const categories = await fetchCategories();
+    try {
+      formats = await fetchGameplayFormats();
+    } catch (error) {
+      const denied = upstreamDenied(error);
+      if (!denied) throw error;
+      assert.ok(Array.isArray(categories), "categories should be an array");
+      t.skip(`Upstream denies gameplay formats: ${denied}`);
+      return;
+    }
     assert.ok(Array.isArray(formats), "formats should be an array");
     assert.ok(Array.isArray(categories), "categories should be an array");
     if (formats.length > 0) {
@@ -171,7 +189,15 @@ describe("Core API", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () => 
       return;
     }
 
-    const card = await fetchCardById(cards.results[0].id);
+    let card: Awaited<ReturnType<typeof fetchCardById>>;
+    try {
+      card = await fetchCardById(cards.results[0].id);
+    } catch (error) {
+      const denied = upstreamDenied(error);
+      if (!denied) throw error;
+      t.skip(`Upstream denies card details: ${denied}`);
+      return;
+    }
     assert.strictEqual(card.id, cards.results[0].id);
     assert.ok(Boolean(card.display_name ?? card.name), "card name should be present");
   });
@@ -262,6 +288,36 @@ describe("Core API", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () => 
 // ============================================================================
 // Search helpers tests
 // ============================================================================
+
+describe("Decklists", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () => {
+  it("finds a published decklist and fetches it", async (t) => {
+    // A large public event that published decklists. Override when it ages out.
+    const eventId = Number.parseInt(process.env.PLAYHUB_DECKLIST_EVENT_ID ?? "1323660", 10);
+    let event: Event;
+    try {
+      event = await fetchEventDetails(eventId);
+    } catch {
+      t.skip(`Event ${eventId} is unavailable`);
+      return;
+    }
+    if (!areDecklistsPublished(event)) {
+      t.skip(`Event ${eventId} has no published decklists`);
+      return;
+    }
+
+    // One roster page and one deck: never walk a large roster from a routine test run.
+    const page = await fetchEventRegistrations(eventId, 1, 25);
+    const entries = decklistEntriesFromRegistrations(page.results);
+    if (entries.length === 0) {
+      t.skip(`No decklists on the first roster page of event ${eventId}`);
+      return;
+    }
+    const decklist = await fetchDecklist(entries[0].deckId, { locked: true });
+    assert.ok(decklist.count > 0);
+    assert.ok(decklist.sections[0].cards[0].fullName.length > 0);
+    assert.match(formatDecklistText(decklist), /^\d+ \S/);
+  });
+});
 
 describe("Search helpers", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () => {
   it("searches stores and formats compact output", async (t) => {
