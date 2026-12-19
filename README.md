@@ -41,6 +41,14 @@ const stores = await searchStores({
 const standings = await getEventStandings("event-id-here");
 ```
 
+## Upstream availability
+
+Play Hub changes without notice. As of December 2026 it denies anonymous reads of
+`gameplay-formats/` (401) and `deckbuilder/cards/{id}/` (404), so `fetchGameplayFormats`,
+and `fetchCardById` throw, and `loadFilterOptions` loads categories only; card data is still available
+from the card searches and inside decklists. `fetchGames` accepts both the paginated and
+the older array response.
+
 ## Decklists
 
 Organizers can publish the decklists of a tournament. An event reports this as

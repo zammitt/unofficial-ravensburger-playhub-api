@@ -63,16 +63,21 @@ let CATEGORY_MAP: Map<string, string> = new Map();
 
 /** Load and cache formats and categories from the API (called at server startup). */
 export async function loadFilterOptions(): Promise<void> {
-  try {
-    const [formats, categories] = await Promise.all([
-      fetchGameplayFormats(),
-      fetchCategories(),
-    ]);
-    updateFilterMaps(formats, categories);
-    console.error(`Loaded ${FORMAT_MAP.size} formats and ${CATEGORY_MAP.size} categories from API`);
-  } catch (error) {
-    console.error("Warning: Failed to load filter options from API:", error);
+  // Load each list on its own: one denied endpoint must not discard the other.
+  const [formats, categories] = await Promise.allSettled([
+    fetchGameplayFormats(),
+    fetchCategories(),
+  ]);
+  for (const result of [formats, categories]) {
+    if (result.status === "rejected") {
+      console.error("Warning: Failed to load filter options from API:", result.reason);
+    }
   }
+  updateFilterMaps(
+    formats.status === "fulfilled" ? formats.value : [],
+    categories.status === "fulfilled" ? categories.value : []
+  );
+  console.error(`Loaded ${FORMAT_MAP.size} formats and ${CATEGORY_MAP.size} categories from API`);
 }
 
 /** Update the in-memory format/category maps (e.g. after list_filters refresh). */
@@ -171,7 +176,7 @@ function cacheTtlForEvent(event: Event): number {
 export async function fetchGameplayFormats(): Promise<GameplayFormat[]> {
   const url = `${API_BASE}/gameplay-formats/?game_slug=disney-lorcana`;
   const response = await fetchWithRetry(url, { headers: { Referer: "https://tcg.ravensburgerplay.com/" } });
-  if (!response.ok) throw new Error("Failed to fetch formats");
+  if (!response.ok) throw new Error(`Failed to fetch formats: ${response.status} ${response.statusText}`);
   return response.json();
 }
 
@@ -203,7 +208,11 @@ export async function fetchGames(): Promise<GameSummary[]> {
     const text = await response.text();
     throw new Error(`Failed to fetch games: ${response.status} ${response.statusText} - ${text}`);
   }
-  return response.json();
+  // Play Hub now paginates this list; older responses were a bare array.
+  const payload = await response.json() as GameSummary[] | { results?: GameSummary[] };
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.results)) return payload.results;
+  throw new Error("Unexpected games response shape");
 }
 
 export async function fetchGameDetails(gameSlug: string): Promise<GameSummary> {
