@@ -24,5 +24,8 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Run unit tests
+        run: node --test dist/test/decks.test.js
+
       - name: Run integration tests
         run: npm run test:integration

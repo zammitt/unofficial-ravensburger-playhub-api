@@ -2,7 +2,11 @@ import assert from "node:assert";
 import { describe, it } from "node:test";
 import {
   // Core API
+  areDecklistsPublished,
   expandStatusesForApi,
+  fetchEventDecklistEntries,
+  formatDecklistText,
+  getPlayerDecklist,
   fetchAllEventStandings,
   fetchAllRoundStandings,
   fetchCardById,
@@ -262,6 +266,32 @@ describe("Core API", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () => 
 // ============================================================================
 // Search helpers tests
 // ============================================================================
+
+describe("Decklists", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () => {
+  it("lists published decklists and fetches one", async (t) => {
+    // A large public event that published decklists. Override when it ages out.
+    const eventId = Number.parseInt(process.env.PLAYHUB_DECKLIST_EVENT_ID ?? "1323660", 10);
+    let event: Event;
+    try {
+      event = await fetchEventDetails(eventId);
+    } catch {
+      t.skip(`Event ${eventId} is unavailable`);
+      return;
+    }
+    if (!areDecklistsPublished(event)) {
+      t.skip(`Event ${eventId} has no published decklists`);
+      return;
+    }
+
+    const entries = await fetchEventDecklistEntries(eventId);
+    assert.ok(entries.length > 0);
+    const result = await getPlayerDecklist(eventId, entries[0].playerId);
+    assert.ok(result);
+    assert.ok(result.decklist.count > 0);
+    assert.ok(result.decklist.sections[0].cards[0].fullName.length > 0);
+    assert.match(formatDecklistText(result.decklist), /^\d+ \S/);
+  });
+});
 
 describe("Search helpers", { timeout: INTEGRATION_TIMEOUT_MS, concurrency: 1 }, () => {
   it("searches stores and formats compact output", async (t) => {
